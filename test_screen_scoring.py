@@ -495,6 +495,119 @@ def test_growth_cache_version() -> None:
         check(fetched, ["OLD"], "the next run reads it from the cache")
 
 
+def test_growth_cache_share_gap() -> None:
+    section("_compute_growth_cached: a statement without a share count")
+    hour, day = 3600, 86400
+    now = time.time()
+    fetched: list[str] = []
+
+    def no_share_row(tkr, info):
+        # What Yahoo sent on 2026-12-04: the statement, minus the share row.
+        fetched.append(info["symbol"])
+        info["revenueCAGR3y"] = 0.25
+
+    def with_share_row(tkr, info):
+        no_share_row(tkr, info)
+        info["shareCountChange"] = -0.015
+
+    def entry(age, metrics, **extra):
+        return {"ts": now - age, "v": ap._FUND_CACHE_VERSION,
+                "metrics": metrics, **extra}
+
+    statement = {"revenueCAGR3y": 0.2}
+    cache = {
+        # Expired, with a good reading from yesterday's fetch.
+        "KEEP": entry(25 * hour, {**statement, "shareCountChange": -0.02}),
+        # Expired, but its reading is older than the carry window.
+        "STALE": entry(25 * hour, {**statement, "shareCountChange": -0.02},
+                       share_ts=now - (ap.SHARE_COUNT_CARRY_DAYS + 1) * day),
+        # The cache as the 9:10 run left it: the gap, written 5 hours ago.
+        "GAP": entry(5 * hour, dict(statement)),
+        # The same gap, but only just written.
+        "NEWGAP": entry(10 * 60, dict(statement)),
+        # A good reading 5 hours old, and an ETF with no statement at all.
+        "GOOD": entry(5 * hour, {**statement, "shareCountChange": -0.01}),
+        "ETF": entry(5 * hour, {}),
+    }
+
+    def run(ticker, compute):
+        info = {"symbol": ticker}
+        with patched(ap, _compute_multi_year_growth=compute):
+            ap._compute_growth_cached(None, info, ticker)
+        return info
+
+    with tempfile.TemporaryDirectory() as d, \
+            patched(ap, _fund_cache=cache, _fund_cache_dirty=False,
+                    _FUNDAMENTALS_CACHE_PATH=Path(d) / "f.json",
+                    _fund_share_gaps=0, _fund_share_carried=0), \
+            patched(ap.os, environ={}):
+        keep = run("KEEP", no_share_row)
+        check(keep.get("shareCountChange"), -0.02,
+              "a refetch that loses the share row keeps yesterday's reading")
+        check((ap._fund_cache["KEEP"].get("share_carried"),
+               ap._fund_cache["KEEP"]["metrics"].get("shareCountChange"),
+               round(now - ap._fund_cache["KEEP"]["share_ts"])),
+              (True, -0.02, 25 * hour),
+              "and caches it marked as carried, dated when it was really read")
+        stale = run("STALE", no_share_row)
+        check(stale.get("shareCountChange"), None,
+              "a reading past the carry window is not kept")
+        check((ap._fund_share_gaps, ap._fund_share_carried), (2, 1),
+              "the run counts both gaps and the one reading it kept")
+
+        fetched.clear()
+        for t in ("GAP", "NEWGAP", "GOOD", "ETF"):
+            run(t, with_share_row)
+        check(fetched, ["GAP"],
+              "a gap over an hour old is refetched; a fresh gap, a good "
+              "reading and an ETF are cache hits")
+        check((ap._fund_cache["GAP"]["metrics"].get("shareCountChange"),
+               ap._fund_cache["GAP"].get("share_carried")), (-0.015, None),
+              "the refetch stores the new reading as a real one")
+
+        fetched.clear()
+        cache["KEEP"]["ts"] = now - 2 * hour
+        keep = run("KEEP", with_share_row)
+        check((fetched, keep.get("shareCountChange"),
+               ap._fund_cache["KEEP"].get("share_carried")),
+              (["KEEP"], -0.015, None),
+              "a carried reading is retried within the hour and replaced "
+              "once Yahoo sends the row again")
+
+
+def test_share_count_outage() -> None:
+    section("share_count_outage: pruning stands down when share counts vanish")
+
+    def stock(t, shares=-0.02, bb=75.0, error=None):
+        return SimpleNamespace(ticker=t, share_count_change=shares,
+                               buyback_score=bb, error=error)
+
+    def book(n_missing, n_total=12):
+        return [stock(f"S{i}", shares=None if i < n_missing else -0.02)
+                for i in range(n_total)]
+
+    etfs = [stock(f"E{i}", shares=None, bb=None) for i in range(20)]
+    outage = ap.share_count_outage([book(11), etfs], mode="buyback")
+    check(outage, "11 of 12 stocks have no share-count reading, so the "
+                  "Buyback rule misses for nearly all of them",
+          "11 of 12 stocks without a reading is an outage; ETFs don't count")
+    check(bool(ap.share_count_outage([book(11)], mode="buyback-cal")), True,
+          "under the recalibrated Buyback base too")
+    check(ap.share_count_outage([book(11)], mode="composite"), None,
+          "other bases don't read share counts, so they prune as usual")
+    check(ap.share_count_outage([book(6)], mode="buyback"), None,
+          "half the book without a reading is not enough")
+    check(ap.share_count_outage([book(9, n_total=9)], mode="buyback"), None,
+          "nor are fewer than ten stocks to judge by")
+    held = book(4)
+    check(ap.share_count_outage([held, held, held[:2]], mode="buyback"), None,
+          "a name on several lists counts once")
+    errored = book(3) + [stock(f"X{i}", shares=None, error="boom")
+                         for i in range(10)]
+    check(ap.share_count_outage([errored], mode="buyback"), None,
+          "errored analyses don't count (they are never pruned anyway)")
+
+
 # ----------------------------------------------- 4. the scan and its cache ----
 
 def _fake_scorer(verdicts: dict, scored: list):
@@ -874,6 +987,7 @@ def main() -> int:
               test_quote_summary, test_prefilter_one, test_prefilter_universe,
               test_scorer_matches_the_holding, test_scorer_refusals,
               test_growth_cache_guard, test_growth_cache_version,
+              test_growth_cache_share_gap, test_share_count_outage,
               test_fcf_eligible,
               test_fcf_yield_currency,
               test_fetch_us_universe,

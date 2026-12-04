@@ -3066,11 +3066,29 @@ _GROWTH_METRIC_KEYS = (
 # entry with another stamp is refetched once, like an expired one — about
 # three statement requests a name. 2: shareCountChange, for the Buyback base.
 _FUND_CACHE_VERSION = 2
+# Yahoo can answer a statement request in full except the diluted share count.
+# On 2026-12-04 every name fetched from 9:10 ET on came back with revenue,
+# earnings and margins but no share row, and since no request was refused the
+# gap was cached for a day: the Buyback rule missed for the whole book, and
+# pruning removed eleven healthy Screening names on it. So a refetch that
+# loses a reading the name had keeps the old one (share counts move once a
+# year), for up to SHARE_COUNT_CARRY_DAYS after it was last read, and any
+# entry whose statement came back without a fresh reading is refetched after
+# SHARE_COUNT_RETRY_HOURS rather than the full TTL.
+SHARE_COUNT_RETRY_HOURS = 1.0
+SHARE_COUNT_CARRY_DAYS = 30
+# Metrics that only come from the income statement: one of them in an entry
+# means the statement came back, so a missing share count there is a gap in
+# Yahoo's answer, not a fund or ETF with no statements at all.
+_STATEMENT_METRIC_KEYS = ("revenueCAGR3y", "earningsCAGR3y",
+                          "operatingMarginAvg3y")
 _fund_cache_lock = threading.Lock()
 _fund_cache: Optional[dict] = None
 _fund_cache_dirty = False          # True once a miss adds/updates an entry
 _fund_hits = 0
 _fund_misses = 0
+_fund_share_gaps = 0               # fetched this run: statement, no share count
+_fund_share_carried = 0            # ... of which kept the last reading
 
 # After-hours price override (ticker -> Robinhood extended-hours last price).
 # main() populates this in --source robinhood mode when the regular session is
@@ -3121,14 +3139,23 @@ def _compute_growth_cached(tkr, info: dict, ticker: str) -> None:
 
     Nothing is cached if Yahoo refused any request meanwhile: yfinance turns a
     refused statement fetch into an empty table, and caching what came of it
-    would score the name on 1-year fallbacks for the next 24 hours."""
+    would score the name on 1-year fallbacks for the next 24 hours.
+
+    A statement that comes back without a share count keeps the name's last
+    reading and is refetched sooner (see SHARE_COUNT_RETRY_HOURS)."""
     global _fund_cache_dirty, _fund_hits, _fund_misses
+    global _fund_share_gaps, _fund_share_carried
     ttl = _fundamentals_ttl_hours()
-    if ttl > 0:
-        with _fund_cache_lock:
-            entry = _load_fund_cache().get(ticker)
-        if (entry and entry.get("v") == _FUND_CACHE_VERSION
-                and (time.time() - entry.get("ts", 0)) < ttl * 3600):
+    if ttl <= 0:
+        _compute_multi_year_growth(tkr, info)
+        return
+    with _fund_cache_lock:
+        entry = _load_fund_cache().get(ticker)
+    if entry and entry.get("v") == _FUND_CACHE_VERSION:
+        max_age = ttl * 3600
+        if _share_count_pending(entry):
+            max_age = min(max_age, SHARE_COUNT_RETRY_HOURS * 3600)
+        if (time.time() - entry.get("ts", 0)) < max_age:
             for k, v in (entry.get("metrics") or {}).items():
                 info[k] = v
             with _fund_cache_lock:
@@ -3138,16 +3165,51 @@ def _compute_growth_cached(tkr, info: dict, ticker: str) -> None:
     refusals_before = yahoo_limits.refusals()
     _compute_multi_year_growth(tkr, info)
 
-    if ttl > 0:
-        refused = yahoo_limits.refusals() != refusals_before
-        metrics = {k: info[k] for k in _GROWTH_METRIC_KEYS if k in info}
+    refused = yahoo_limits.refusals() != refusals_before
+    now = time.time()
+    fresh = {"ts": now, "v": _FUND_CACHE_VERSION}
+    if "shareCountChange" in info:
+        fresh["share_ts"] = now
+    elif any(k in info for k in _STATEMENT_METRIC_KEYS):
+        carried = _last_share_reading(entry, now)
+        if carried is not None:
+            info["shareCountChange"], fresh["share_ts"] = carried
+            fresh["share_carried"] = True
         with _fund_cache_lock:
-            _fund_misses += 1
-            if not refused:
-                _load_fund_cache()[ticker] = {"ts": time.time(),
-                                              "v": _FUND_CACHE_VERSION,
-                                              "metrics": metrics}
-                _fund_cache_dirty = True
+            _fund_share_gaps += 1
+            _fund_share_carried += carried is not None
+    fresh["metrics"] = {k: info[k] for k in _GROWTH_METRIC_KEYS if k in info}
+    with _fund_cache_lock:
+        _fund_misses += 1
+        if not refused:
+            _load_fund_cache()[ticker] = fresh
+            _fund_cache_dirty = True
+
+
+def _share_count_pending(entry: dict) -> bool:
+    """Whether a cache entry's statement came back without a fresh share
+    count — none at all, or one carried over from an earlier fetch — so it is
+    worth asking Yahoo again before the full TTL is up."""
+    metrics = entry.get("metrics") or {}
+    return (any(k in metrics for k in _STATEMENT_METRIC_KEYS)
+            and ("shareCountChange" not in metrics
+                 or bool(entry.get("share_carried"))))
+
+
+def _last_share_reading(entry: Optional[dict],
+                        now: float) -> Optional[tuple[float, float]]:
+    """(share count change, when it was read) from an earlier cache entry of
+    any version, if that reading is under SHARE_COUNT_CARRY_DAYS old. Entries
+    from before share_ts was recorded were read when they were written."""
+    if not entry:
+        return None
+    value = (entry.get("metrics") or {}).get("shareCountChange")
+    read_at = entry.get("share_ts", entry.get("ts"))
+    if value is None or read_at is None:
+        return None
+    if now - read_at > SHARE_COUNT_CARRY_DAYS * 86400:
+        return None
+    return value, read_at
 
 
 def _flush_fund_cache() -> None:
@@ -5811,7 +5873,11 @@ def analyze_positions_parallel(
     _flush_fund_cache()
     if _fund_hits or _fund_misses:
         print(f"[fundamentals-cache] {_fund_hits} hit / {_fund_misses} miss "
-              f"(skipped {_fund_hits} statement-fetch pairs)")
+              f"(skipped {_fund_hits} statement-fetch pairs)"
+              + (f"; {_fund_share_gaps} fetched without a share count "
+                 f"({_fund_share_carried} kept the last reading, all retry "
+                 f"in {SHARE_COUNT_RETRY_HOURS:g}h)"
+                 if _fund_share_gaps else ""))
     _flush_price_cache()
     if _price_hits or _price_misses or _price_held_back:
         print(f"[risk] Price history: {_price_hits} cached today / "
@@ -5877,6 +5943,40 @@ def select_watchlist_prune_candidates(
         if ticks:
             out[wl_name] = ticks
     return out
+
+
+# Under the Buyback base a name with no share-count reading misses the rule
+# and sits at a neutral ~50, under the prune bar. A few of those are normal
+# (Yahoo has no share row for some filers). Most of the book at once is a gap
+# in Yahoo's answers, as on 2026-12-04, and pruning on it deletes healthy
+# names from Robinhood, which the re-add cooldown then keeps out for a month.
+SHARE_OUTAGE_MIN_NAMES = 10      # fewer stocks than this: too few to judge
+SHARE_OUTAGE_FRACTION = 0.5      # more than this share without a reading
+
+
+def share_count_outage(groups, mode: Optional[str] = None) -> Optional[str]:
+    """Why pruning should stand down this run, or None.
+
+    groups: lists of PositionAnalysis (holdings, each watchlist). Only the
+    Buyback base reads share counts, so under any other base this is None.
+    Counts each stock once (rows with a Buyback rule reading; ETFs have
+    none), skipping errored analyses."""
+    if split_base_mode(mode or base_score_mode())[0] != "buyback":
+        return None
+    stocks = {}
+    for items in groups:
+        for pa in items or ():
+            if (not getattr(pa, "error", None)
+                    and getattr(pa, "buyback_score", None) is not None):
+                stocks[pa.ticker] = pa
+    if len(stocks) < SHARE_OUTAGE_MIN_NAMES:
+        return None
+    missing = [t for t, pa in stocks.items()
+               if getattr(pa, "share_count_change", None) is None]
+    if len(missing) <= SHARE_OUTAGE_FRACTION * len(stocks):
+        return None
+    return (f"{len(missing)} of {len(stocks)} stocks have no share-count "
+            f"reading, so the Buyback rule misses for nearly all of them")
 
 
 # The Robinhood watchlist the universe scan feeds. Pruning already owns the
@@ -14676,9 +14776,14 @@ def main():
     if args.prune_watchlists and watchlists_analyzed and args.source == "robinhood":
         try:
             import robinhood_source as rhs
-            candidates = select_watchlist_prune_candidates(
-                watchlists_analyzed, threshold=args.prune_threshold)
-            if not candidates:
+            outage = share_count_outage([results, *watchlists_analyzed.values()])
+            candidates = ({} if outage else select_watchlist_prune_candidates(
+                watchlists_analyzed, threshold=args.prune_threshold))
+            if outage:
+                print(f"\n[prune] Not pruning this run: {outage}. That is a "
+                      f"gap in Yahoo's data, not weak names; pruning resumes "
+                      f"once the readings are back.")
+            elif not candidates:
                 print(f"\n[prune] No watchlist tickers below verdict score "
                       f"{args.prune_threshold:g} — nothing to remove.")
             for wl_name, ticks in candidates.items():
