@@ -3070,10 +3070,13 @@ _FUND_CACHE_VERSION = 2
 # On 2026-12-04 every name fetched from 9:10 ET on came back with revenue,
 # earnings and margins but no share row, and since no request was refused the
 # gap was cached for a day: the Buyback rule missed for the whole book, and
-# pruning removed eleven healthy Screening names on it. So a refetch that
-# loses a reading the name had keeps the old one (share counts move once a
-# year), for up to SHARE_COUNT_CARRY_DAYS after it was last read, and any
-# entry whose statement came back without a fresh reading is refetched after
+# pruning removed eleven healthy Screening names on it. Yahoo kept leaving it
+# out for GitHub's runners all afternoon while serving it to other clients.
+# So a statement without a share count takes it from the company's SEC
+# filings (sec_share_count_change); failing that, a refetch that loses a
+# reading the name had keeps the old one (share counts move once a year) for
+# up to SHARE_COUNT_CARRY_DAYS after it was last read; and an entry whose
+# statement came back without a fresh reading is refetched after
 # SHARE_COUNT_RETRY_HOURS rather than the full TTL.
 SHARE_COUNT_RETRY_HOURS = 1.0
 SHARE_COUNT_CARRY_DAYS = 30
@@ -3088,6 +3091,7 @@ _fund_cache_dirty = False          # True once a miss adds/updates an entry
 _fund_hits = 0
 _fund_misses = 0
 _fund_share_gaps = 0               # fetched this run: statement, no share count
+_fund_share_sec = 0                # ... of which SEC filings filled
 _fund_share_carried = 0            # ... of which kept the last reading
 
 # After-hours price override (ticker -> Robinhood extended-hours last price).
@@ -3141,13 +3145,17 @@ def _compute_growth_cached(tkr, info: dict, ticker: str) -> None:
     refused statement fetch into an empty table, and caching what came of it
     would score the name on 1-year fallbacks for the next 24 hours.
 
-    A statement that comes back without a share count keeps the name's last
-    reading and is refetched sooner (see SHARE_COUNT_RETRY_HOURS)."""
+    A statement that comes back without a share count takes it from the
+    company's SEC filings instead; failing that it keeps the name's last
+    reading, and either way short of a fresh one it is refetched sooner (see
+    SHARE_COUNT_RETRY_HOURS)."""
     global _fund_cache_dirty, _fund_hits, _fund_misses
-    global _fund_share_gaps, _fund_share_carried
+    global _fund_share_gaps, _fund_share_carried, _fund_share_sec
     ttl = _fundamentals_ttl_hours()
     if ttl <= 0:
         _compute_multi_year_growth(tkr, info)
+        if _yahoo_share_gap(info):
+            _fill_share_count_from_sec(info, ticker)
         return
     with _fund_cache_lock:
         entry = _load_fund_cache().get(ticker)
@@ -3170,13 +3178,19 @@ def _compute_growth_cached(tkr, info: dict, ticker: str) -> None:
     fresh = {"ts": now, "v": _FUND_CACHE_VERSION}
     if "shareCountChange" in info:
         fresh["share_ts"] = now
-    elif any(k in info for k in _STATEMENT_METRIC_KEYS):
-        carried = _last_share_reading(entry, now)
-        if carried is not None:
-            info["shareCountChange"], fresh["share_ts"] = carried
-            fresh["share_carried"] = True
+    elif _yahoo_share_gap(info):
+        carried = None
+        from_sec = _fill_share_count_from_sec(info, ticker)
+        if from_sec:
+            fresh["share_ts"], fresh["share_src"] = now, "sec"
+        else:
+            carried = _last_share_reading(entry, now)
+            if carried is not None:
+                info["shareCountChange"], fresh["share_ts"] = carried
+                fresh["share_carried"] = True
         with _fund_cache_lock:
             _fund_share_gaps += 1
+            _fund_share_sec += from_sec
             _fund_share_carried += carried is not None
     fresh["metrics"] = {k: info[k] for k in _GROWTH_METRIC_KEYS if k in info}
     with _fund_cache_lock:
@@ -3210,6 +3224,100 @@ def _last_share_reading(entry: Optional[dict],
     if now - read_at > SHARE_COUNT_CARRY_DAYS * 86400:
         return None
     return value, read_at
+
+
+def _yahoo_share_gap(info: dict) -> bool:
+    """Yahoo's income statement came back, but with no share count reading."""
+    return ("shareCountChange" not in info
+            and any(k in info for k in _STATEMENT_METRIC_KEYS))
+
+
+# The share count from the company's own filings, for when Yahoo's statement
+# leaves it out. SEC's XBRL API serves every annual weighted-average diluted
+# share count a US filer has reported; the second concept is for companies
+# with nothing dilutive, which report one basic-and-diluted figure. Foreign
+# filers (20-F under IFRS, e.g. TSM) have neither, so Yahoo stays their only
+# source. Checked 2026-12-04: NVDA -1.17%, CINF -0.06%, WRB -0.83%, the same
+# as Yahoo's numbers to the hundredth.
+_SEC_SHARE_CONCEPTS = ("WeightedAverageNumberOfDilutedSharesOutstanding",
+                       "WeightedAverageNumberOfShareOutstandingBasicAndDiluted")
+_SEC_ANNUAL_FORMS = ("10-K", "20-F", "40-F")     # and their amendments
+_SEC_YEAR_DAYS = (350, 380)        # a fiscal year: 52 or 53 weeks, or a year
+_SEC_YEAR_GAP_DAYS = (330, 400)    # two readings in a row, a year apart
+_SEC_STALE_DAYS = 550              # newest year over ~18 months old: no reading
+
+
+def sec_share_count_change(concept: dict,
+                           today: Optional[date] = None) -> Optional[float]:
+    """The latest fiscal year's diluted share count against the year before,
+    as a fraction (-0.012 = down 1.2%), from an SEC companyconcept response.
+
+    Only full-year figures from annual reports count. Each year's figure is
+    taken from the latest filing that reports it, so both years come from
+    the newest 10-K, whose prior-year comparative is restated for any split.
+    None when the two newest years aren't consecutive, the newest is stale,
+    or the ratio is outside BUYBACK_SHARE_RATIO_BOUNDS, like the Yahoo
+    reading."""
+    today = today or datetime.now(ZoneInfo("America/New_York")).date()
+    by_end: dict[date, dict] = {}
+    for f in ((concept or {}).get("units") or {}).get("shares") or ():
+        try:
+            start = date.fromisoformat(f["start"])
+            end = date.fromisoformat(f["end"])
+            val = float(f["val"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        form = str(f.get("form") or "")
+        if not form.startswith(_SEC_ANNUAL_FORMS) or val <= 0:
+            continue
+        if not _SEC_YEAR_DAYS[0] <= (end - start).days <= _SEC_YEAR_DAYS[1]:
+            continue
+        kept = by_end.get(end)
+        if kept is None or str(f.get("filed") or "") >= str(kept.get("filed") or ""):
+            by_end[end] = {**f, "val": val}
+    if len(by_end) < 2:
+        return None
+    prior_end, end = sorted(by_end)[-2:]
+    if (today - end).days > _SEC_STALE_DAYS:
+        return None
+    if not _SEC_YEAR_GAP_DAYS[0] <= (end - prior_end).days <= _SEC_YEAR_GAP_DAYS[1]:
+        return None
+    ratio = by_end[end]["val"] / by_end[prior_end]["val"]
+    lo, hi = BUYBACK_SHARE_RATIO_BOUNDS
+    return ratio - 1.0 if lo <= ratio <= hi else None
+
+
+def _sec_share_count_lookup(ticker: str) -> Optional[float]:
+    """Fetch and read a ticker's share-count change from SEC filings: one
+    gated request per concept tried, after the once-a-run ticker→CIK map.
+    None on any failure, or for a name SEC has no figure for."""
+    try:
+        from insider_trading import _resolve_cik, _sec_get
+    except ImportError:
+        return None
+    try:
+        cik = _resolve_cik(ticker)
+        if not cik:
+            return None
+        for concept in _SEC_SHARE_CONCEPTS:
+            resp = _sec_get("https://data.sec.gov/api/xbrl/companyconcept/"
+                            f"CIK{cik:010d}/us-gaap/{concept}.json")
+            if resp.status_code == 200:
+                change = sec_share_count_change(resp.json())
+                if change is not None:
+                    return change
+    except Exception:
+        return None
+    return None
+
+
+def _fill_share_count_from_sec(info: dict, ticker: str) -> bool:
+    """Put the SEC filings' share-count change into `info` if there is one."""
+    change = _sec_share_count_lookup(ticker)
+    if change is None:
+        return False
+    info["shareCountChange"] = change
+    return True
 
 
 def _flush_fund_cache() -> None:
@@ -5874,9 +5982,11 @@ def analyze_positions_parallel(
     if _fund_hits or _fund_misses:
         print(f"[fundamentals-cache] {_fund_hits} hit / {_fund_misses} miss "
               f"(skipped {_fund_hits} statement-fetch pairs)"
-              + (f"; {_fund_share_gaps} fetched without a share count "
-                 f"({_fund_share_carried} kept the last reading, all retry "
-                 f"in {SHARE_COUNT_RETRY_HOURS:g}h)"
+              + (f"; {_fund_share_gaps} came back from Yahoo without a share "
+                 f"count: {_fund_share_sec} filled from SEC filings, "
+                 f"{_fund_share_carried} kept the last reading, "
+                 f"{_fund_share_gaps - _fund_share_sec} retry in "
+                 f"{SHARE_COUNT_RETRY_HOURS:g}h"
                  if _fund_share_gaps else ""))
     _flush_price_cache()
     if _price_hits or _price_misses or _price_held_back:
