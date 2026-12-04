@@ -539,7 +539,9 @@ def test_growth_cache_share_gap() -> None:
     with tempfile.TemporaryDirectory() as d, \
             patched(ap, _fund_cache=cache, _fund_cache_dirty=False,
                     _FUNDAMENTALS_CACHE_PATH=Path(d) / "f.json",
-                    _fund_share_gaps=0, _fund_share_carried=0), \
+                    _fund_share_gaps=0, _fund_share_carried=0,
+                    _fund_share_sec=0,
+                    _sec_share_count_lookup=lambda t: None), \
             patched(ap.os, environ={}):
         keep = run("KEEP", no_share_row)
         check(keep.get("shareCountChange"), -0.02,
@@ -573,6 +575,163 @@ def test_growth_cache_share_gap() -> None:
               (["KEEP"], -0.015, None),
               "a carried reading is retried within the hour and replaced "
               "once Yahoo sends the row again")
+
+
+def _sec_fact(start, end, val, filed, form="10-K"):
+    return {"start": start, "end": end, "val": val, "filed": filed,
+            "form": form}
+
+
+def test_sec_share_count_change() -> None:
+    section("sec_share_count_change: the filings' year-on-year share count")
+    from datetime import date
+    today = date(2026, 12, 4)
+    # NVDA's shape: a 10-for-1 split in 2024, so the 2024 10-K's own figure
+    # is pre-split and the 2025 10-K restates it; 10-Q and quarterly rows too.
+    nvda = {"units": {"shares": [
+        _sec_fact("2023-01-30", "2024-01-28", 2.494e9, "2024-02-21"),
+        _sec_fact("2023-01-30", "2024-01-28", 24.94e9, "2025-02-26"),
+        _sec_fact("2024-01-29", "2025-01-26", 24.804e9, "2025-02-26"),
+        _sec_fact("2024-01-29", "2025-01-26", 24.804e9, "2026-02-25"),
+        _sec_fact("2025-01-27", "2026-01-25", 24.514e9, "2026-02-25"),
+        _sec_fact("2025-10-27", "2026-01-25", 24.4e9, "2026-02-25"),   # Q4
+        _sec_fact("2026-07-28", "2026-10-26", 24.3e9, "2026-11-19", "10-Q"),
+    ]}}
+    got = ap.sec_share_count_change(nvda, today)
+    check(round(got, 4), round(24.514 / 24.804 - 1, 4),
+          "the two newest fiscal years, from annual figures only")
+    restated_last = {"units": {"shares": [
+        _sec_fact("2023-01-30", "2024-01-28", 24.94e9, "2025-02-26"),
+        _sec_fact("2024-01-29", "2025-01-26", 2.4804e9, "2025-02-26"),
+        _sec_fact("2024-01-29", "2025-01-26", 24.804e9, "2026-02-25"),
+        _sec_fact("2025-01-27", "2026-01-25", 24.514e9, "2026-02-25"),
+    ]}}
+    check(round(ap.sec_share_count_change(restated_last, today), 4),
+          round(24.514 / 24.804 - 1, 4),
+          "a year reported twice takes the latest filing's figure, so a "
+          "split doesn't read as a 10x change")
+    check(round(ap.sec_share_count_change({"units": {"shares": [
+        _sec_fact("2024-01-01", "2024-12-31", 100e6, "2025-02-10", "20-F"),
+        _sec_fact("2025-01-01", "2025-12-31", 98e6, "2026-02-10", "10-K/A"),
+    ]}}, today), 4), -0.02, "amendments and 20-F filings count as annual")
+    gap = {"units": {"shares": [
+        _sec_fact("2023-01-01", "2023-12-31", 100e6, "2024-02-10"),
+        _sec_fact("2025-01-01", "2025-12-31", 98e6, "2026-02-10"),
+    ]}}
+    check(ap.sec_share_count_change(gap, today), None,
+          "a missing year in between gives no reading")
+    stale = {"units": {"shares": [
+        _sec_fact("2022-01-01", "2022-12-31", 100e6, "2023-02-10"),
+        _sec_fact("2023-01-01", "2023-12-31", 98e6, "2024-02-10"),
+    ]}}
+    check(ap.sec_share_count_change(stale, today), None,
+          "nor does a newest year that is stale")
+    doubled = {"units": {"shares": [
+        _sec_fact("2024-01-01", "2024-12-31", 100e6, "2025-02-10"),
+        _sec_fact("2025-01-01", "2025-12-31", 200e6, "2026-02-10"),
+    ]}}
+    check(ap.sec_share_count_change(doubled, today), None,
+          "a ratio outside the bounds Yahoo's reading uses is left unset")
+    check((ap.sec_share_count_change({}, today),
+           ap.sec_share_count_change({"units": {"shares": [
+               {"end": "2025-12-31", "val": "x"}]}}, today)), (None, None),
+          "empty or malformed responses give no reading")
+
+
+def test_sec_share_count_lookup() -> None:
+    section("_sec_share_count_lookup: CIK, then each concept until one reads")
+    import insider_trading as it
+    good = {"units": {"shares": [
+        _sec_fact("2024-01-01", "2024-12-31", 100e6, "2025-02-10"),
+        _sec_fact("2025-01-01", "2025-12-31", 97e6, "2026-02-10"),
+    ]}}
+    asked: list[str] = []
+
+    def fake_get(url, timeout=10):
+        asked.append(url.rsplit("/", 1)[1])
+        if "BasicAndDiluted" in url:
+            return SimpleNamespace(status_code=200, json=lambda: good)
+        return SimpleNamespace(status_code=404, json=lambda: {})
+
+    with patched(it, _resolve_cik=lambda t: 320193 if t == "AAA" else None,
+                 _sec_get=fake_get), \
+            patched(ap, sec_share_count_change=lambda c, today=None:
+                    round(c["units"]["shares"][1]["val"]
+                          / c["units"]["shares"][0]["val"] - 1, 4)):
+        check(ap._sec_share_count_lookup("AAA"), -0.03,
+              "falls through to the basic-and-diluted concept")
+        check(asked, [f"{c}.json" for c in ap._SEC_SHARE_CONCEPTS],
+              "trying the diluted concept first")
+        asked.clear()
+        check((ap._sec_share_count_lookup("FOREIGN"), asked), (None, []),
+              "no CIK, no request")
+
+    def boom(url, timeout=10):
+        raise OSError("network down")
+
+    with patched(it, _resolve_cik=lambda t: 1, _sec_get=boom):
+        check(ap._sec_share_count_lookup("AAA"), None,
+              "a failed request gives no reading instead of an error")
+
+
+def test_growth_cache_sec_fill() -> None:
+    section("_compute_growth_cached: SEC filings fill Yahoo's share-count gap")
+    now = time.time()
+    asked: list[str] = []
+
+    def sec(ticker):
+        asked.append(ticker)
+        return {"SEC": -0.03, "OLD": None}.get(ticker)
+
+    def yahoo(share):
+        def compute(tkr, info):
+            info["revenueCAGR3y"] = 0.25
+            if share is not None:
+                info["shareCountChange"] = share
+        return compute
+
+    cache = {"OLD": {"ts": now - 25 * 3600, "v": ap._FUND_CACHE_VERSION,
+                     "metrics": {"revenueCAGR3y": 0.2,
+                                 "shareCountChange": -0.02}}}
+
+    def run(ticker, compute):
+        info = {"symbol": ticker}
+        with patched(ap, _compute_multi_year_growth=compute):
+            ap._compute_growth_cached(None, info, ticker)
+        return info
+
+    with tempfile.TemporaryDirectory() as d, \
+            patched(ap, _fund_cache=cache, _fund_cache_dirty=False,
+                    _FUNDAMENTALS_CACHE_PATH=Path(d) / "f.json",
+                    _fund_share_gaps=0, _fund_share_carried=0,
+                    _fund_share_sec=0, _sec_share_count_lookup=sec), \
+            patched(ap.os, environ={}):
+        filled = run("SEC", yahoo(None))
+        entry = ap._fund_cache["SEC"]
+        check((filled.get("shareCountChange"), entry.get("share_src"),
+               entry.get("share_carried"), ap._share_count_pending(entry)),
+              (-0.03, "sec", None, False),
+              "Yahoo's gap is filled from SEC, cached as a real reading "
+              "that needs no early retry")
+        old = run("OLD", yahoo(None))
+        check((old.get("shareCountChange"),
+               ap._fund_cache["OLD"].get("share_carried")), (-0.02, True),
+              "with nothing from SEC either, the last reading is kept")
+        check((ap._fund_share_gaps, ap._fund_share_sec,
+               ap._fund_share_carried), (2, 1, 1),
+              "the run counts the gaps, the SEC fill and the carried one")
+        asked.clear()
+        run("YAHOO", yahoo(-0.01))
+        run("ETF", lambda tkr, info: None)
+        check(asked, [], "SEC isn't asked when Yahoo has the reading, or "
+                         "for a name with no statement at all")
+    with patched(ap, _sec_share_count_lookup=sec,
+                 _compute_multi_year_growth=yahoo(None)), \
+            patched(ap.os, environ={"FUNDAMENTALS_CACHE_TTL_HOURS": "0"}):
+        info = {"symbol": "SEC"}
+        ap._compute_growth_cached(None, info, "SEC")
+        check(info.get("shareCountChange"), -0.03,
+              "the fallback works with the cache turned off too")
 
 
 def test_share_count_outage() -> None:
@@ -987,7 +1146,9 @@ def main() -> int:
               test_quote_summary, test_prefilter_one, test_prefilter_universe,
               test_scorer_matches_the_holding, test_scorer_refusals,
               test_growth_cache_guard, test_growth_cache_version,
-              test_growth_cache_share_gap, test_share_count_outage,
+              test_growth_cache_share_gap, test_sec_share_count_change,
+              test_sec_share_count_lookup, test_growth_cache_sec_fill,
+              test_share_count_outage,
               test_fcf_eligible,
               test_fcf_yield_currency,
               test_fetch_us_universe,
